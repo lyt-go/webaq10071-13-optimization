@@ -1,6 +1,27 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
+import {
+  allRows,
+  currentRevision,
+  listRows,
+  readReceipts,
+  readRowsFresh,
+  resetRows,
+  saveRows,
+  saveRowsIfUnchanged,
+  updateReceipt,
+} from '@/data/local-store'
+import type {
+  ActionResult,
+  BatchAcceptedEntry,
+  BatchReceipt,
+  BatchRejectedEntry,
+  BatchRunHandle,
+  EntryRow,
+  ModuleMeta,
+  OverviewResult,
+  PageResult,
+  ReceiptVerdict,
+} from '@/data/types'
 import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
@@ -48,6 +69,42 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
+type ActionEvaluation =
+  | { ok: true; row: EntryRow }
+  | { ok: false; reason: string }
+
+// 只做规则判断，不落盘。单条操作和批量分片共用同一套规则，
+// 保证「批量提交」与逐条点击的受理口径一致。
+function evaluateAction(
+  meta: ModuleMeta,
+  rows: EntryRow[],
+  row: EntryRow,
+  action: string,
+): ActionEvaluation {
+  const target = domainFor(meta.key).actionTarget(action)
+  if (!target) {
+    return { ok: false, reason: `${meta.entity}没有登记「${action}」这个动作` }
+  }
+  const hold = meta.hold
+  if (hold && action === hold.action) {
+    const link = row[hold.match_field]
+    const sourceRows = hold.source === meta.key ? rows : readRowsFresh(hold.source)
+    if (!link || sourceRows.some((source) => source[hold.match_field] === link && source.status === hold.source_status)) {
+      return { ok: false, reason: hold.message }
+    }
+  }
+  const lastStatus = meta.statuses[meta.statuses.length - 1]
+  return {
+    ok: true,
+    row: {
+      ...row,
+      status: target,
+      pending: target !== lastStatus && target !== '已确认',
+      abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+    },
+  }
+}
+
 export function runAction(key: string, id: number, action: string): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
@@ -59,22 +116,12 @@ export function runAction(key: string, id: number, action: string): ActionResult
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
   }
-  const hold = meta.hold
-  if (hold && action === hold.action) {
-    const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
-      return { ok: false, message: hold.message }
-    }
-  }
-  const lastStatus = meta.statuses[meta.statuses.length - 1]
-  const updated: EntryRow = {
-    ...rows[index],
-    status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+  const evaluation = evaluateAction(meta, rows, rows[index], action)
+  if (!evaluation.ok) {
+    return { ok: false, message: evaluation.reason }
   }
   const next = [...rows]
-  next[index] = updated
+  next[index] = evaluation.row
   saveRows(key, next)
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
 }
@@ -286,19 +333,28 @@ export function importFromJson(jsonStr: string): ImportResult {
 
 // ========== 批量操作 ==========
 
+// 兼容旧调用：同步整批处理，只在结束时落盘一次。
+// 界面上的「批量提交确认」走 startBatchRun，它分片执行并可随时取消。
 export function batchRunAction(key: string, action: string): { success: number; failed: number; message: string } {
-  const rows = listRows(key)
+  const meta = moduleMeta(key)
+  const target = domainFor(key).actionTarget(action)
+  if (!target) {
+    return { success: 0, failed: 0, message: `${meta.entity}没有登记「${action}」这个动作` }
+  }
+  const rows = readRowsFresh(key)
+  const next = [...rows]
   let success = 0
   let failed = 0
-
-  for (const row of rows) {
-    const result = runAction(key, Number(row.id), action)
-    if (result.ok) {
+  for (let index = 0; index < next.length; index++) {
+    const evaluation = evaluateAction(meta, next, next[index], action)
+    if (evaluation.ok) {
+      next[index] = evaluation.row
       success++
     } else {
       failed++
     }
   }
+  if (success > 0) saveRows(key, next)
   return {
     success,
     failed,
@@ -324,6 +380,337 @@ export function batchResetAll(): void {
   for (const meta of MODULE_BY_KEY.values()) {
     resetRows(meta.key)
   }
+}
+
+// ========== 分片批量提交（可取消、带版本回执） ==========
+
+export interface BatchRunOptions {
+  /** 每个分片最多处理的记录数，默认 8。 */
+  chunkSize?: number
+  /** 单个分片最长处理时间，默认 6ms。 */
+  sliceBudgetMs?: number
+  onProgress?: (receipt: BatchReceipt) => void
+  /** 本分片刚受理并落盘的记录，视图可就地更新对应行，避免整表重绘。 */
+  onAccepted?: (rows: EntryRow[]) => void
+}
+
+// 让出主线程：优先等下一帧，页面不可见时用 48ms 定时器兜底，
+// 两种情况都远小于 100ms，保证批量过程中输入始终能及时处理。
+function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined') {
+      setTimeout(resolve, 0)
+      return
+    }
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, 48)
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(finish)
+    } else {
+      setTimeout(finish, 0)
+    }
+  })
+}
+
+function newBatchId(): string {
+  return `B${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+export function startBatchRun(
+  key: string,
+  action: string,
+  options: BatchRunOptions = {},
+): BatchRunHandle {
+  const meta = moduleMeta(key)
+  const target = domainFor(key).actionTarget(action)
+  if (!target) {
+    throw new Error(`${meta.entity}没有登记「${action}」这个动作`)
+  }
+  const chunkSize = Math.max(1, options.chunkSize ?? 8)
+  const sliceBudgetMs = Math.max(1, options.sliceBudgetMs ?? 6)
+
+  // 批开始时的候选范围和状态快照：后续回执、核对都以这份为准。
+  const startRows = readRowsFresh(key)
+  const snapshot = startRows.map((row) => ({ id: Number(row.id), status: String(row.status) }))
+  const startRevision = currentRevision()
+
+  const receipt: BatchReceipt = {
+    batchId: newBatchId(),
+    moduleKey: key,
+    moduleName: meta.name,
+    action,
+    targetStatus: target,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    heartbeatAt: new Date().toISOString(),
+    status: 'running',
+    startRevision,
+    endRevision: null,
+    externalChange: false,
+    totalCandidates: snapshot.length,
+    processed: 0,
+    snapshot,
+    accepted: [],
+    rejected: [],
+  }
+  // 批开始时先落一份空回执，另一个标签页立刻就能看到本批已开始。
+  updateReceipt(key, receipt) as Promise<unknown>
+
+  let cursor = 0
+  let frozen = false
+  let expectedRevision = startRevision
+  let persistCountdown = 0
+  let resolvePromise: (value: BatchReceipt) => void = () => {}
+  const promise = new Promise<BatchReceipt>((resolve) => {
+    resolvePromise = resolve
+  })
+
+  function publish() {
+    options.onProgress?.(receipt)
+  }
+
+  function persist() {
+    void updateReceipt(key, receipt)
+  }
+
+  function finalize(status: BatchReceipt['status']) {
+    if (frozen) return
+    frozen = true
+    receipt.status = status
+    receipt.finishedAt = new Date().toISOString()
+    receipt.endRevision = currentRevision()
+    // 结束/取消时写一份完整回执；之后任何迟来的分片都不会再改它。
+    persist()
+    publish()
+    resolvePromise(receipt)
+  }
+
+  function runSlice() {
+    if (frozen) return
+
+    let revisionAtRead = currentRevision()
+    if (revisionAtRead !== expectedRevision) {
+      // 批开始后别的标签页或本页其他操作写过数据，标记回执。
+      receipt.externalChange = true
+    }
+    let workingRows = readRowsFresh(key)
+    revisionAtRead = currentRevision()
+
+    const positionById = new Map<number, number>()
+    workingRows.forEach((row, index) => positionById.set(Number(row.id), index))
+
+    const nextRows = [...workingRows]
+    const acceptedThisSlice: EntryRow[] = []
+    const acceptedBefore = receipt.accepted.length
+    const rejectedBefore = receipt.rejected.length
+    const cursorBefore = cursor
+    let changed = false
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+
+    while (cursor < snapshot.length) {
+      if (frozen) break
+      const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt
+      if (cursor > cursorBefore && (cursor >= cursorBefore + chunkSize || elapsed > sliceBudgetMs)) {
+        break
+      }
+      const snap = snapshot[cursor]
+      const position = positionById.get(snap.id)
+      if (position === undefined) {
+        receipt.rejected.push({ id: snap.id, reason: '记录已不存在' })
+        cursor++
+        continue
+      }
+      const current = nextRows[position]
+      if (String(current.status) !== snap.status) {
+        // 批开始后这一条被改过，不覆盖它；回执里写明未受理原因。
+        receipt.rejected.push({
+          id: snap.id,
+          reason: `状态已变更（批开始时「${snap.status}」，当前「${String(current.status)}」）`,
+        })
+        cursor++
+        continue
+      }
+      const evaluation = evaluateAction(meta, nextRows, current, action)
+      if (!evaluation.ok) {
+        receipt.rejected.push({ id: snap.id, reason: evaluation.reason })
+        cursor++
+        continue
+      }
+      nextRows[position] = evaluation.row
+      acceptedThisSlice.push(evaluation.row)
+      receipt.accepted.push({
+        id: snap.id,
+        status: String(evaluation.row.status),
+        pending: Boolean(evaluation.row.pending),
+        acceptedAt: new Date().toISOString(),
+        row: evaluation.row,
+      })
+      changed = true
+      cursor++
+    }
+
+    // 若分片计算期间又有别的写入落盘，丢弃本片结果、退回游标重试，
+    // 避免用旧快照覆盖别人刚写的数据，也避免受理范围悄悄多算。
+    if (currentRevision() !== revisionAtRead) {
+      receipt.externalChange = true
+      receipt.accepted.length = acceptedBefore
+      receipt.rejected.length = rejectedBefore
+      cursor = cursorBefore
+      receipt.processed = cursor
+      publish()
+      schedule()
+      return
+    }
+
+    if (changed) {
+      const committed = saveRowsIfUnchanged(key, nextRows, revisionAtRead)
+      if (committed === null) {
+        // 分片计算期间别的标签页刚写盘：本片作废，退回游标重算。
+        receipt.externalChange = true
+        receipt.accepted.length = acceptedBefore
+        receipt.rejected.length = rejectedBefore
+        cursor = cursorBefore
+        receipt.processed = cursor
+        publish()
+        schedule()
+        return
+      }
+      expectedRevision = committed
+    }
+    receipt.processed = cursor
+    receipt.heartbeatAt = new Date().toISOString()
+
+    if (acceptedThisSlice.length) {
+      options.onAccepted?.(acceptedThisSlice)
+    }
+    // 运行中按分片节流持久化，取消/结束时再写一次完整回执。
+    if (++persistCountdown >= 8) {
+      persistCountdown = 0
+      persist()
+    }
+    publish()
+
+    if (cursor >= snapshot.length) {
+      finalize('completed')
+      return
+    }
+    schedule()
+  }
+
+  function schedule() {
+    void yieldToMain().then(() => {
+      if (!frozen) runSlice()
+    })
+  }
+
+  publish()
+  schedule()
+
+  return {
+    receipt,
+    promise,
+    cancel: () => finalize('cancelled'),
+  }
+}
+
+export function getStoredReceipt(key: string): BatchReceipt | null {
+  const stored = readReceipts()[key] as BatchReceipt | undefined
+  if (!stored || typeof stored !== 'object' || !Array.isArray(stored.accepted) || !Array.isArray(stored.snapshot)) {
+    return null
+  }
+  // 批处理随页面存在；超过一段时间没有心跳，说明原页面已关闭/刷新，
+  // 视为在最后已受理处中断，回执照旧可按「已取消」口径核对。
+  if (stored.status === 'running') {
+    const beat = Date.parse(stored.heartbeatAt ?? stored.startedAt)
+    if (Number.isFinite(beat) && Date.now() - beat > 15000) {
+      return {
+        ...stored,
+        status: 'cancelled',
+        interrupted: true,
+        finishedAt: stored.finishedAt ?? new Date(beat).toISOString(),
+        endRevision: stored.endRevision ?? null,
+      }
+    }
+  }
+  return stored
+}
+
+/** 回执核对：该编号是否在原批受理、受理时状态、当前列表状态是否已变化。 */
+export function inspectReceipt(receipt: BatchReceipt | null, key: string, id: number): ReceiptVerdict | null {
+  if (!receipt) return null
+  const snapshotStatus = receipt.snapshot.find((row) => row.id === id)?.status ?? null
+  const accepted = receipt.accepted.find((row) => row.id === id) ?? null
+  const rejected = receipt.rejected.find((row) => row.id === id) ?? null
+  const liveRow = listRows(key).find((row) => Number(row.id) === id)
+  const liveStatus = liveRow ? String(liveRow.status) : null
+  const inSnapshot = snapshotStatus !== null
+  const authorityStatus = accepted ? accepted.status : snapshotStatus
+  const liveDiffers = liveStatus !== authorityStatus
+
+  let reason: string
+  if (accepted) {
+    reason = `编号 ${id} 在原批已受理（受理时状态「${accepted.status}」）`
+  } else if (rejected) {
+    reason = `编号 ${id} 未在原批受理（${rejected.reason}）`
+  } else if (inSnapshot) {
+    reason = receipt.status === 'cancelled'
+      ? `编号 ${id} 在取消时尚未处理，未在原批受理`
+      : `编号 ${id} 尚未处理，未在原批受理`
+  } else {
+    reason = `编号 ${id} 不在本批候选范围内`
+  }
+  if (liveDiffers) {
+    reason += `；当前列表状态「${liveStatus ?? '不存在'}」，与回执版本不同`
+  }
+
+  return {
+    id,
+    inSnapshot,
+    acceptedInBatch: Boolean(accepted),
+    acceptanceStatus: accepted?.status ?? null,
+    snapshotStatus,
+    liveStatus,
+    liveDiffers,
+    reason,
+  }
+}
+
+/** 下载回执受理范围：状态取自回执冻结值，不读当前列表。 */
+export function downloadBatchReceipt(receipt: BatchReceipt | null): void {
+  if (!receipt) return
+  const meta = moduleMeta(receipt.moduleKey)
+  const header = ['批次', '编号', '状态', '待处理', '受理时刻', ...meta.fields]
+  const lines = [header.map(csvCell).join(',')]
+  const accepted = [...receipt.accepted].sort((a, b) => a.id - b.id)
+  for (const entry of accepted) {
+    lines.push([
+      receipt.batchId,
+      entry.id,
+      entry.status,
+      entry.pending ? '是' : '否',
+      entry.acceptedAt,
+      ...meta.fields.map((field) => entry.row[field] ?? ''),
+    ].map(csvCell).join(','))
+  }
+  const blob = new Blob([`﻿${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `batch-receipt-${meta.key}-${receipt.batchId}.csv`
+  document.body.appendChild(anchor)
+  anchor.click()
+  document.body.removeChild(anchor)
+  URL.revokeObjectURL(url)
+}
+
+export function downloadStoredBatchReceipt(key: string): void {
+  downloadBatchReceipt(getStoredReceipt(key))
 }
 
 // ========== 增强导出 ==========

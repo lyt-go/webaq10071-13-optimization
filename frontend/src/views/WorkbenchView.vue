@@ -12,14 +12,93 @@
         <button class="btn" data-testid="export" type="button" @click="exportRows">
           导出{{ meta.name }}清单
         </button>
-        <button class="btn" type="button" @click="batchConfirm">
+        <button
+          class="btn"
+          data-testid="batch-confirm"
+          type="button"
+          :disabled="batchRunning"
+          @click="batchConfirm"
+        >
           批量提交确认
+        </button>
+        <button
+          v-if="batchRunning"
+          class="btn ghost"
+          data-testid="batch-cancel"
+          type="button"
+          @click="cancelBatch"
+        >
+          取消
         </button>
         <button class="btn" type="button" @click="resetCurrentModule">
           重置本模块
         </button>
       </div>
     </header>
+
+    <section v-if="batch" class="batch-panel" data-testid="batch-panel">
+      <div class="batch-head">
+        <strong data-testid="batch-status">{{ batchHeadline }}</strong>
+        <span v-if="receiptStale" class="batch-rank" data-testid="batch-rank">
+          回执版本 v{{ batch.endRevision ?? batch.startRevision }} / 列表版本 v{{ liveRevision }}
+        </span>
+        <span data-testid="batch-progress">
+          已处理 {{ batch.processed }}/{{ batch.totalCandidates }} · 受理 {{ batch.accepted.length }} 条
+        </span>
+        <div class="batch-actions">
+          <button
+            class="btn"
+            data-testid="batch-download"
+            type="button"
+            :disabled="batchRunning || !batch.accepted.length"
+            @click="downloadReceipt"
+          >
+            下载回执受理范围
+          </button>
+          <button class="btn ghost" type="button" data-testid="batch-dismiss" @click="dismissBatch">
+            收起回执
+          </button>
+        </div>
+      </div>
+      <div class="batch-meter" data-testid="batch-meter" aria-hidden="true">
+        <span :style="{ width: `${batchPercent}%` }"></span>
+      </div>
+      <p v-if="batchRunning" class="batch-note">可继续在工作台操作；点「取消」只终止尚未确认的范围。</p>
+      <form class="batch-lookup" @submit.prevent="lookupId">
+        <label class="filter-item">
+          <span>核对编号是否在原批受理</span>
+          <input v-model="lookupNumber" data-testid="batch-lookup" inputmode="numeric" placeholder="输入编号，如 203" />
+        </label>
+        <button class="btn" data-testid="batch-lookup-submit" type="submit">核对回执</button>
+      </form>
+      <p
+        v-if="lookupResult"
+        class="batch-verdict"
+        :class="lookupResult.acceptedInBatch ? 'accepted' : 'not-accepted'"
+        data-testid="batch-verdict"
+      >{{ lookupResult.reason }}</p>
+      <ul v-if="batch.rejected.length" class="batch-rejects">
+        <li v-for="item in batch.rejected.slice(0, 5)" :key="item.id">
+          编号 {{ item.id }} 未受理：{{ item.reason }}
+        </li>
+        <li v-if="batch.rejected.length > 5">…另有 {{ batch.rejected.length - 5 }} 条未受理</li>
+      </ul>
+      <details v-if="!batchRunning && pendingCandidates.length" class="batch-left">
+        <summary>
+          未受理 {{ pendingCandidates.length }} 条
+          （<template v-for="(item, index) in batchStatusCounts" :key="item.status">
+            {{ index ? '、' : '' }}{{ item.status }} {{ item.count }}
+          </template>）
+          — 这些记录保留原状态和操作资格
+        </summary>
+        <p class="batch-left-ids">
+          {{ pendingCandidates.slice(0, 20).map((item) => item.id).join('、') }}<template v-if="pendingCandidates.length > 20">…</template>
+        </p>
+      </details>
+      <p v-if="batch.externalChange" class="batch-note" data-testid="batch-external">
+        批处理期间检测到其他标签页改动了数据：回执按批开始时的状态冻结，未受理的记录保持原样。
+      </p>
+    </section>
 
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
@@ -108,19 +187,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   createEntry,
+  downloadBatchReceipt,
   downloadEntries,
+  getStoredReceipt,
+  inspectReceipt,
   listEntries,
   moduleMeta,
   runAction as applyAction,
-  batchRunAction,
+  startBatchRun,
   resetModule,
-  generateCrossModuleReport,
+  type BatchRunOptions,
 } from '@/api/local-service'
-import type { EntryRow } from '@/data/types'
+import { currentRevision, onExternalChange } from '@/data/local-store'
+import type { BatchReceipt, BatchRunHandle, EntryRow, ReceiptVerdict } from '@/data/types'
 import { domainFor } from '@/domain'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -133,6 +216,69 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+const storedBatch = getStoredReceipt(meta.key)
+// 挂载时若回执仍是运行中，说明发起它的页面已刷新/关闭/离开：
+// 本页没有可取消的批，按「中断」口径冻结核对，避免误以为还在跑。
+const batch = ref<BatchReceipt | null>(
+  storedBatch && storedBatch.status === 'running'
+    ? { ...storedBatch, status: 'cancelled', interrupted: true }
+    : storedBatch,
+)
+// 只有本页真正发起的批才算「运行中」；刷新页后遗留的运行回执按中断口径核对。
+const batchRunning = ref(false)
+const lookupNumber = ref('')
+const lookupResult = ref<ReceiptVerdict | null>(null)
+const liveRevision = ref(currentRevision())
+let activeBatch: BatchRunHandle | null = null
+let externalReloadTimer: ReturnType<typeof setTimeout> | null = null
+
+// 回执冻结后若列表版本继续前进，说明回执和当前列表不是同一版本。
+const receiptStale = computed(() => {
+  const current = batch.value
+  if (!current || current.status === 'running') return false
+  return current.endRevision !== null && liveRevision.value !== current.endRevision
+})
+
+const batchHeadline = computed(() => {
+  const current = batch.value
+  if (!current) return ''
+  if (current.status === 'running') {
+    // 本页发起时由点击后立刻置为运行；刷新遗留的回执按「已中止」展示。
+    return batchRunning.value ? `正在批量${current.action}…` : `上次批量${current.action}已中止`
+  }
+  if (current.status === 'cancelled') {
+    return current.interrupted
+      ? '上次批量提交已中断：仅保留中断前已确认的受理范围'
+      : '已取消：本批仅受理取消前已确认的部分'
+  }
+  return `批量${current.action}完成`
+})
+
+const batchPercent = computed(() => {
+  const current = batch.value
+  if (!current || current.totalCandidates === 0) return 0
+  return Math.min(100, Math.round((current.processed / current.totalCandidates) * 100))
+})
+
+// 只看本批候选范围内、且尚未受理的记录，逐条说明为何未受理。
+const pendingCandidates = computed(() => {
+  const current = batch.value
+  if (!current) return []
+  const accepted = new Set(current.accepted.map((entry) => entry.id))
+  const rejected = new Map(current.rejected.map((entry) => [entry.id, entry.reason]))
+  return current.snapshot
+    .filter((entry) => !accepted.has(entry.id))
+    .map((entry) => ({ id: entry.id, status: entry.status, reason: rejected.get(entry.id) ?? '' }))
+})
+
+const batchStatusCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const entry of pendingCandidates.value) {
+    counts.set(entry.status, (counts.get(entry.status) ?? 0) + 1)
+  }
+  return [...counts.entries()].map(([status, count]) => ({ status, count }))
+})
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -252,18 +398,75 @@ async function runAction(action: string, row: EntryRow) {
   }
 }
 
-async function batchConfirm() {
-  errorMessage.value = ''
-  try {
-    const result = await batchRunAction(meta.key, '提交确认')
-    errorMessage.value = result.message
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '批量确认失败'
+function applyAccepted(updated: EntryRow[]) {
+  if (!updated.length) return
+  const byId = new Map(updated.map((row) => [Number(row.id), row]))
+  rows.value = rows.value.map((row) => byId.get(Number(row.id)) ?? row)
+}
+
+function batchOptions(): BatchRunOptions {
+  return {
+    onProgress: (receipt) => {
+      // 用浅拷贝替换引用，确保每个分片的进度都会触发渲染，
+      // 而不是依赖受理行更新顺带刷新。
+      batch.value = { ...receipt }
+      batchRunning.value = receipt.status === 'running'
+      if (receipt.status !== 'running' && lookupNumber.value.trim()) {
+        lookupResult.value = inspectReceipt(receipt, meta.key, Number(lookupNumber.value))
+      }
+    },
+    onAccepted: applyAccepted,
   }
 }
 
+function batchConfirm() {
+  if (batchRunning.value) return
+  errorMessage.value = ''
+  lookupResult.value = null
+  const handle = startBatchRun(meta.key, '提交确认', batchOptions())
+  activeBatch = handle
+  batch.value = { ...handle.receipt }
+  batchRunning.value = true
+  void handle.promise.then((receipt) => {
+    if (activeBatch === handle) activeBatch = null
+    batch.value = { ...receipt }
+    batchRunning.value = false
+    liveRevision.value = currentRevision()
+    // 结束/取消后只拉一次完整列表；运行中靠 onAccepted 就地更新。
+    void reload()
+  })
+}
+
+function cancelBatch() {
+  // 取消立即冻结受理范围；已在处理中的分片也不会再追加受理。
+  activeBatch?.cancel()
+}
+
+function dismissBatch() {
+  if (batchRunning.value) return
+  batch.value = null
+  lookupResult.value = null
+}
+
+function downloadReceipt() {
+  try {
+    downloadBatchReceipt(batch.value)
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '回执下载失败'
+  }
+}
+
+function lookupId() {
+  const id = Number(lookupNumber.value)
+  if (!Number.isFinite(id) || !lookupNumber.value.trim()) {
+    lookupResult.value = null
+    return
+  }
+  lookupResult.value = inspectReceipt(batch.value, meta.key, id)
+}
+
 async function resetCurrentModule() {
+  if (batchRunning.value) return
   if (confirm(`确定要重置${meta.name}模块为初始示例数据吗？`)) {
     resetModule(meta.key)
     await reload()
@@ -279,10 +482,35 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    liveRevision.value = currentRevision()
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+// 另一个标签页改动数据时刷新列表，并更新列表版本号；
+// 批处理运行中不刷列表（回执冻结自己的范围），但版本号照记，结束后可核对。
+function scheduleExternalReload() {
+  liveRevision.value = currentRevision()
+  if (batchRunning.value) return
+  if (externalReloadTimer) clearTimeout(externalReloadTimer)
+  externalReloadTimer = setTimeout(() => {
+    externalReloadTimer = null
+    void reload()
+  }, 200)
+}
+
+let stopExternalWatch: (() => void) | null = null
+
+onMounted(() => {
+  void reload()
+  stopExternalWatch = onExternalChange(scheduleExternalReload)
+})
+
+onBeforeUnmount(() => {
+  activeBatch?.cancel()
+  activeBatch = null
+  stopExternalWatch?.()
+  if (externalReloadTimer) clearTimeout(externalReloadTimer)
+})
 </script>

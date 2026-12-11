@@ -262,3 +262,56 @@ h2 {
 .fail-tag { background: #fed7d7; color: #9b2c2c; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .warn-tag { background: #feebc8; color: #9a4b00; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .head-meta { color: var(--muted); font-size: 12px; }
+/* 批量提交回执 */
+.batch-panel {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-left: 4px solid #708c70;
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin: 0 0 14px;
+}
+.batch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+}
+.batch-head strong { color: #163e32; }
+.batch-actions { display: flex; gap: 8px; margin-left: auto; }
+.batch-meter {
+  height: 6px;
+  border-radius: 999px;
+  background: #e3eae4;
+  overflow: hidden;
+  margin: 10px 0 12px;
+}
+.batch-meter span {
+  display: block;
+  height: 100%;
+  background: #708c70;
+  transition: width 0.12s linear;
+}
+.batch-lookup { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin: 0; }
+.batch-lookup input { min-width: 180px; }
+.batch-verdict {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.batch-verdict.accepted { background: #dce9cc; color: #1b4d2a; }
+.batch-verdict.not-accepted { background: #fdeccd; color: #7a3d00; }
+.batch-rejects { margin: 10px 0 0; padding-left: 18px; color: #7a3d00; font-size: 12px; }
+.batch-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+.batch-rank {
+  font-size: 11px;
+  color: #7a3d00;
+  background: #fdeccd;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.batch-left { margin-top: 10px; font-size: 12px; color: #344e40; }
+.batch-left summary { cursor: pointer; }
+.batch-left-ids { margin: 6px 0 0; color: var(--muted); line-height: 1.6; }
